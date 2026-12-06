@@ -26,7 +26,9 @@ class StressBody(BaseModel):
 
 
 class StampBody(StressBody):
-    pass
+    # 甲写法：回样单号与实测壁厚必须与盖章同笔提交；只给 wall_mm 视为借邻批充数。
+    sample_gauge_id: int | None = None
+    wall_mm: float | None = Field(default=None, ge=0.1, le=5.0)
 
 
 class DispositionBody(BaseModel):
@@ -74,7 +76,13 @@ def stress(lot_id: int, body: StressBody, authorization: str | None = Header(def
 @router.post("/lots/{lot_id}/stamp")
 def stamp(lot_id: int, body: StampBody, authorization: str | None = Header(default=None)) -> dict:
     session = _require_session(authorization)
-    result = ship_svc.apply_pass_stamp(lot_id, body.stress_mpa, session["user_id"])
+    result = ship_svc.apply_pass_stamp(
+        lot_id,
+        body.stress_mpa,
+        session["user_id"],
+        sample_gauge_id=body.sample_gauge_id,
+        wall_mm=body.wall_mm,
+    )
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("reason") or result.get("cuts"))
     return result

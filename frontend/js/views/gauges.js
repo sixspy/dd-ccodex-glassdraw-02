@@ -36,8 +36,23 @@
       }
 
       async function markReturn(id) {
-        await GlassApi.gauges.markReturn(id);
-        await load();
+        err.value = "";
+        try {
+          const measured = window.prompt("回样实测壁厚 mm（样管必须回到实验室）", "");
+          if (measured == null || measured.trim() === "") {
+            err.value = "回样须带实测壁厚，禁用估算顶替";
+            return;
+          }
+          const mm = Number(measured);
+          if (!Number.isFinite(mm) || mm <= 0) {
+            err.value = "回样壁厚须为有效读数";
+            return;
+          }
+          await GlassApi.gauges.markReturn(id, mm);
+          await load();
+        } catch (e) {
+          err.value = e.message;
+        }
       }
 
       onMounted(load);

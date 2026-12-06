@@ -96,6 +96,57 @@ CREATE TABLE IF NOT EXISTS stress_stamps (
     FOREIGN KEY (stamper_id) REFERENCES users(id)
 );
 
+-- 正式章册：只有“壁厚回样与盖章同笔事务”成功时才落行的唯一权威。
+CREATE TABLE IF NOT EXISTS stamp_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lot_id INTEGER NOT NULL,
+    sample_gauge_id INTEGER NOT NULL,
+    sample_tube_no TEXT NOT NULL,
+    wall_mm REAL NOT NULL,
+    sample_returned INTEGER NOT NULL DEFAULT 1,
+    stress_mpa REAL,
+    stamper_id INTEGER NOT NULL,
+    stamped_at TEXT NOT NULL,
+    voided INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (lot_id) REFERENCES ship_lots(id),
+    FOREIGN KEY (sample_gauge_id) REFERENCES wall_gauges(id),
+    FOREIGN KEY (stamper_id) REFERENCES users(id)
+);
+
+-- 一个批次只允许一条“未作废”的正式章行；已撤下的历史行保留在编年里。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_stamp_ledger_active_lot
+    ON stamp_ledger(lot_id) WHERE voided = 0;
+
+-- 影子盖章匣：乙写法的未回样意图落点。甲口径选定后本表只作禁写对照，
+-- 任何时刻都不应有 promoted 行与正式章册并存。
+CREATE TABLE IF NOT EXISTS stamp_shadow (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lot_id INTEGER NOT NULL,
+    sample_gauge_id INTEGER,
+    sample_tube_no TEXT,
+    stress_mpa REAL,
+    stamper_id INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    ledger_id INTEGER,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (lot_id) REFERENCES ship_lots(id)
+);
+
+-- 编年审计：章印的每次尝试与撤章都留痕，按时间不可改写。
+CREATE TABLE IF NOT EXISTS stamp_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lot_id INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    sample_gauge_id INTEGER,
+    sample_tube_no TEXT,
+    wall_mm REAL,
+    stamper_id INTEGER,
+    reason TEXT,
+    detail_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (lot_id) REFERENCES ship_lots(id)
+);
+
 CREATE TABLE IF NOT EXISTS maint_plates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     plate_code TEXT NOT NULL UNIQUE,
@@ -135,6 +186,9 @@ TABLE_NAMES = [
     "kiln_slots",
     "ship_lots",
     "stress_stamps",
+    "stamp_ledger",
+    "stamp_shadow",
+    "stamp_audit",
     "maint_plates",
     "mutex_events",
     "shadow_holds",

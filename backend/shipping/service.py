@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
@@ -8,6 +10,31 @@ from backend.stubs.registry import run_cut_checks
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime(UTC_FMT)
+
+
+def _attach_seal_view(conn, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """出窑合格页所需：章印状态只认正式章册，壁厚来源只认该批窑位已回样的实读。"""
+    for row in rows:
+        ledger = fetch_one(
+            conn,
+            "SELECT * FROM stamp_ledger WHERE lot_id = ? AND voided = 0",
+            (row["id"],),
+        )
+        gauges = _slot_gauges(conn, row.get("slot_code"))
+        returned = [g for g in gauges if g.get("sample_returned") and g.get("measured_mm") is not None]
+        pending = [g for g in gauges if not g.get("sample_returned")]
+        if ledger:
+            row["stamp_state"] = "sealed"
+            row["wall_source"] = ledger["wall_mm"]
+            row["seal_sample_tube_no"] = ledger["sample_tube_no"]
+        elif pending or not gauges:
+            row["stamp_state"] = "blocked"
+            row["wall_source"] = None
+            row["blocked_sample_tube_no"] = pending[0]["sample_tube_no"] if pending else None
+        else:
+            row["stamp_state"] = "unsealed"
+            row["wall_source"] = returned[0]["measured_mm"] if returned else None
+    return rows
 
 
 def list_lots(status: str | None = None) -> list[dict[str, Any]]:
@@ -20,8 +47,10 @@ def list_lots(status: str | None = None) -> list[dict[str, Any]]:
         LEFT JOIN furnace_runs r ON r.id = l.run_id
         """
         if status:
-            return fetch_all(conn, sql + " WHERE l.ship_status = ? ORDER BY l.id DESC", (status,))
-        return fetch_all(conn, sql + " ORDER BY l.id DESC LIMIT 200")
+            rows = fetch_all(conn, sql + " WHERE l.ship_status = ? ORDER BY l.id DESC", (status,))
+        else:
+            rows = fetch_all(conn, sql + " ORDER BY l.id DESC LIMIT 200")
+        return _attach_seal_view(conn, rows)
     finally:
         conn.close()
 
@@ -98,38 +127,209 @@ def align_out_count(lot_id: int, out_count: int) -> dict[str, Any]:
         conn.close()
 
 
-def apply_pass_stamp(lot_id: int, stress_mpa: float, stamper_id: int) -> dict[str, Any]:
+def _lot_slot_code(conn, lot: dict[str, Any]) -> str | None:
+    if not lot.get("slot_id"):
+        return None
+    row = fetch_one(conn, "SELECT slot_code FROM kiln_slots WHERE id = ?", (lot["slot_id"],))
+    return row["slot_code"] if row else None
+
+
+def _slot_gauges(conn, slot_code: str | None) -> list[dict[str, Any]]:
+    if not slot_code:
+        return []
+    return fetch_all(
+        conn,
+        "SELECT * FROM wall_gauges WHERE kiln_slot_code = ? ORDER BY id DESC",
+        (slot_code,),
+    )
+
+
+def _audit_refusal(
+    lot_id: int,
+    stamper_id: int,
+    reason: str,
+    gauge: dict[str, Any] | None = None,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT INTO stamp_audit (lot_id, event, sample_gauge_id, sample_tube_no, wall_mm,"
+            " stamper_id, reason, detail_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                lot_id,
+                "refused",
+                (gauge or {}).get("id"),
+                (gauge or {}).get("sample_tube_no"),
+                (gauge or {}).get("measured_mm"),
+                stamper_id,
+                reason,
+                json.dumps(detail or {}, ensure_ascii=False),
+                _utc_now(),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def apply_pass_stamp(
+    lot_id: int,
+    stress_mpa: float,
+    stamper_id: int,
+    sample_gauge_id: int | None = None,
+    wall_mm: float | None = None,
+) -> dict[str, Any]:
+    """甲写法：回样、壁厚来源、应力与正式章册行同笔事务。
+
+    样未回（或壁厚来源为空）时整笔撤下，正式章行零改；拒绝只写编年审计。
+    邻批壁厚不得借来充数：wall_mm 必须与 sample_gauge_id 同时提交。
+    """
     lot = _get_lot(lot_id)
     if not lot:
         return {"ok": False, "reason": "批次不存在"}
-    gauge_pending = fetch_one(
-        get_connection(),
-        "SELECT COUNT(*) AS c FROM wall_gauges WHERE sample_returned = 0",
-    )
-    ctx = {
-        "sample_returned": 0 if gauge_pending and gauge_pending["c"] else 1,
-        "stress_checked": lot.get("stress_checked", 0),
-        "stamp_applied": lot.get("stamp_applied", 0),
-    }
-    cuts = run_cut_checks("ship_stamp", ctx)
-    blocking = [c for c in cuts if c.get("block")]
-    if blocking:
-        return {"ok": False, "cuts": blocking}
-    if not lot.get("stress_checked"):
-        return {"ok": False, "reason": "出窑缺应力快测联检"}
+
+    if wall_mm is not None and sample_gauge_id is None:
+        reason = "壁厚样未回禁盖出窑合格章：不得借用邻批壁厚顶替"
+        _audit_refusal(lot_id, stamper_id, reason, detail={"wall_mm": wall_mm})
+        return {"ok": False, "reason": reason}
+
     conn = get_connection()
+    conn.isolation_level = None  # 显式事务，取写锁后再判定，防止双请求各写一笔
+    committed = False
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        lot = fetch_one(conn, "SELECT * FROM ship_lots WHERE id = ?", (lot_id,))
+        if not lot:
+            conn.rollback()
+            return {"ok": False, "reason": "批次不存在"}
+
+        if fetch_one(conn, "SELECT id FROM stamp_ledger WHERE lot_id = ? AND voided = 0", (lot_id,)):
+            conn.rollback()
+            reason = "该批次已有正式章册行，不得重复盖章"
+            _audit_refusal(lot_id, stamper_id, reason)
+            return {"ok": False, "reason": reason}
+
+        slot_code = _lot_slot_code(conn, lot)
+        gauges = _slot_gauges(conn, slot_code)
+
+        chosen: dict[str, Any] | None = None
+        if sample_gauge_id is not None:
+            chosen = fetch_one(conn, "SELECT * FROM wall_gauges WHERE id = ?", (sample_gauge_id,))
+            if not chosen:
+                conn.rollback()
+                reason = "壁厚样未回禁盖出窑合格章：所提样管不存在"
+                _audit_refusal(lot_id, stamper_id, reason)
+                return {"ok": False, "reason": reason}
+            if slot_code and chosen["kiln_slot_code"] != slot_code:
+                conn.rollback()
+                reason = "壁厚样未回禁盖出窑合格章：样管不属于本批窑位，不得借邻批充数"
+                _audit_refusal(lot_id, stamper_id, reason, gauge=chosen)
+                return {"ok": False, "reason": reason}
+
+        # 同笔事务里把所提样管标回，并写入实测壁厚（只能记在这一支上）。
+        if chosen is not None:
+            new_mm = chosen["measured_mm"]
+            if new_mm is None:
+                if wall_mm is None:
+                    conn.rollback()
+                    reason = "壁厚样未回禁盖出窑合格章：壁厚来源为空"
+                    _audit_refusal(lot_id, stamper_id, reason, gauge=chosen)
+                    return {"ok": False, "reason": reason}
+                new_mm = float(wall_mm)
+            conn.execute(
+                "UPDATE wall_gauges SET sample_returned = 1, measured_mm = ? WHERE id = ?",
+                (new_mm, chosen["id"]),
+            )
+            chosen = {**chosen, "sample_returned": 1, "measured_mm": new_mm}
+
+        # 本批窑位的样管仍滞留 → 整笔撤下，正式章行零改。
+        refreshed = _slot_gauges(conn, slot_code)
+        pending = [g for g in refreshed if not g.get("sample_returned")]
+        missing_source = [g for g in refreshed if g.get("sample_returned") and g.get("measured_mm") is None]
+        if pending:
+            conn.rollback()
+            stuck = pending[0]
+            reason = f"壁厚样未回禁盖出窑合格章：样管 {stuck['sample_tube_no']} 未回实验室"
+            _audit_refusal(lot_id, stamper_id, reason, gauge=stuck)
+            return {"ok": False, "reason": reason}
+        if missing_source:
+            conn.rollback()
+            gap = missing_source[0]
+            reason = f"壁厚样未回禁盖出窑合格章：样管 {gap['sample_tube_no']} 壁厚来源为空"
+            _audit_refusal(lot_id, stamper_id, reason, gauge=gap)
+            return {"ok": False, "reason": reason}
+
+        if chosen is None:
+            eligible = [g for g in refreshed if g.get("sample_returned") and g.get("measured_mm") is not None]
+            if not eligible:
+                conn.rollback()
+                reason = "壁厚样未回禁盖出窑合格章：本批无已回样支"
+                _audit_refusal(lot_id, stamper_id, reason)
+                return {"ok": False, "reason": reason}
+            chosen = eligible[0]
+
+        conn.execute(
+            "INSERT INTO stamp_ledger (lot_id, sample_gauge_id, sample_tube_no, wall_mm,"
+            " sample_returned, stress_mpa, stamper_id, stamped_at, voided)"
+            " VALUES (?,?,?,?,?,?,?,?,0)",
+            (
+                lot_id,
+                chosen["id"],
+                chosen["sample_tube_no"],
+                float(chosen["measured_mm"]),
+                1,
+                stress_mpa,
+                stamper_id,
+                _utc_now(),
+            ),
+        )
         conn.execute(
             "INSERT INTO stress_stamps (lot_id, stress_mpa, prefill_blocked, stamped_at, stamper_id)"
             " VALUES (?,?,?,?,?)",
             (lot_id, stress_mpa, 0, _utc_now(), stamper_id),
         )
         conn.execute(
-            "UPDATE ship_lots SET stamp_applied = 1, ship_status = 'stamped', updated_at = ? WHERE id = ?",
+            "UPDATE ship_lots SET stamp_applied = 1, stress_checked = 1, ship_status = 'stamped',"
+            " updated_at = ? WHERE id = ?",
             (_utc_now(), lot_id),
         )
+        conn.execute(
+            "INSERT INTO stamp_audit (lot_id, event, sample_gauge_id, sample_tube_no, wall_mm,"
+            " stamper_id, reason, detail_json, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                lot_id,
+                "sealed",
+                chosen["id"],
+                chosen["sample_tube_no"],
+                float(chosen["measured_mm"]),
+                stamper_id,
+                "壁厚样已回，同笔事务盖章",
+                json.dumps({"stress_mpa": stress_mpa}, ensure_ascii=False),
+                _utc_now(),
+            ),
+        )
         conn.commit()
-        return {"ok": True}
+        committed = True
+        return {
+            "ok": True,
+            "ledger": fetch_one(
+                conn,
+                "SELECT * FROM stamp_ledger WHERE lot_id = ? AND voided = 0",
+                (lot_id,),
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 - sqlite 唯一约束等竞争冲突
+        if not committed:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(exc, sqlite3.IntegrityError):
+            reason = "该批次已有正式章册行，不得重复盖章"
+            _audit_refusal(lot_id, stamper_id, reason)
+            return {"ok": False, "reason": reason}
+        raise
     finally:
         conn.close()
 
@@ -212,7 +412,7 @@ def set_retail_tag(lot_id: int, tag: str) -> dict[str, Any]:
 def shipping_dashboard() -> dict[str, Any]:
     conn = get_connection()
     try:
-        stamped = fetch_one(conn, "SELECT COUNT(*) AS c FROM ship_lots WHERE stamp_applied = 1")
+        stamped = fetch_one(conn, "SELECT COUNT(*) AS c FROM stamp_ledger WHERE voided = 0")
         in_kiln = fetch_one(conn, "SELECT COUNT(*) AS c FROM ship_lots WHERE ship_status = 'in_kiln'")
         slots = fetch_all(conn, "SELECT slot_code, occupied_count, capacity_tubes FROM kiln_slots")
         return {

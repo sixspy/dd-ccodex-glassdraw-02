@@ -93,8 +93,11 @@
       summary() {
         return request("/api/v1/gauges/summary");
       },
-      markReturn(id) {
-        return request("/api/v1/gauges/wall/" + id + "/return", { method: "POST" });
+      markReturn(id, measured_mm) {
+        return request("/api/v1/gauges/wall/" + id + "/return", {
+          method: "POST",
+          body: JSON.stringify({ measured_mm: measured_mm != null ? measured_mm : null }),
+        });
       },
     },
     shipping: {
@@ -110,10 +113,14 @@
           body: JSON.stringify({ stress_mpa }),
         });
       },
-      stamp(lotId, stress_mpa) {
+      stamp(lotId, stress_mpa, sample_gauge_id, wall_mm) {
         return request("/api/v1/shipping/lots/" + lotId + "/stamp", {
           method: "POST",
-          body: JSON.stringify({ stress_mpa }),
+          body: JSON.stringify({
+            stress_mpa,
+            sample_gauge_id: sample_gauge_id != null ? sample_gauge_id : undefined,
+            wall_mm: wall_mm != null ? wall_mm : undefined,
+          }),
         });
       },
       outCount(lotId, out_tube_count) {

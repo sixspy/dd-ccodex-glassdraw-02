@@ -16,6 +16,11 @@ class GaugeBody(BaseModel):
     gauge_reading_ok: bool = True
 
 
+class SampleReturnBody(BaseModel):
+    # 回样必须带上实测壁厚；无读数不得把样标回（空读禁用估算顶替）。
+    measured_mm: float | None = Field(default=None, ge=0.1, le=5.0)
+
+
 @router.get("/wall")
 def wall_gauges(kiln_slot: str | None = None, authorization: str | None = Header(default=None)) -> dict:
     _require_session(authorization)
@@ -38,9 +43,16 @@ def post_gauge(body: GaugeBody, authorization: str | None = Header(default=None)
 
 
 @router.post("/wall/{gauge_id}/return")
-def sample_return(gauge_id: int, authorization: str | None = Header(default=None)) -> dict:
+def sample_return(
+    gauge_id: int,
+    body: SampleReturnBody | None = None,
+    authorization: str | None = Header(default=None),
+) -> dict:
     _require_session(authorization)
-    return gauge_svc.mark_sample_returned(gauge_id)
+    result = gauge_svc.mark_sample_returned(gauge_id, body.measured_mm if body else None)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("reason"))
+    return result
 
 
 @router.get("/summary")

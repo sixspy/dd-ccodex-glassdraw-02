@@ -73,12 +73,29 @@ def record_gauge_reading(
         conn.close()
 
 
-def mark_sample_returned(gauge_id: int) -> dict[str, Any]:
+REAL_READ_MIN_MM = 0.1
+REAL_READ_MAX_MM = 5.0
+
+
+def mark_sample_returned(gauge_id: int, measured_mm: float | None = None) -> dict[str, Any]:
+    """回样：必须同时带回实验室实测壁厚，不得用估算值把样标回。"""
     conn = get_connection()
     try:
-        conn.execute("UPDATE wall_gauges SET sample_returned = 1 WHERE id = ?", (gauge_id,))
+        row = fetch_one(conn, "SELECT * FROM wall_gauges WHERE id = ?", (gauge_id,))
+        if not row:
+            return {"ok": False, "reason": "样管记录不存在"}
+        effective = measured_mm if measured_mm is not None else row.get("measured_mm")
+        if effective is None:
+            return {"ok": False, "reason": "回样须带实测壁厚，禁用估算顶替"}
+        effective = float(effective)
+        if not (REAL_READ_MIN_MM <= effective <= REAL_READ_MAX_MM):
+            return {"ok": False, "reason": "回样壁厚读数超出合理区间"}
+        conn.execute(
+            "UPDATE wall_gauges SET sample_returned = 1, measured_mm = ? WHERE id = ?",
+            (effective, gauge_id),
+        )
         conn.commit()
-        return {"ok": True}
+        return {"ok": True, "gauge": fetch_one(conn, "SELECT * FROM wall_gauges WHERE id = ?", (gauge_id,))}
     finally:
         conn.close()
 
